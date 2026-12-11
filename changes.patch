@@ -1,0 +1,1013 @@
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+index 5e8a3a7..b5904b5 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+@@ -6577,6 +6577,9 @@ public class MessagesController extends BaseController implements NotificationCe
+                         getMessagesStorage().putUsersAndChats(res.users, null, true, true);
+                         AndroidUtilities.runOnUIThread(() -> {
+                             putUsers(res.users, false);
++                            if (dialogId == getUserConfig().getClientUserId()) {
++                                ProfilePhotoArchive.getInstance(currentAccount).filterOwnPhotos(res);
++                            }
+                             onLoaded(offset, count, res);
+                         });
+                     }
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/NotificationCenter.java b/TMessagesProj/src/main/java/org/telegram/messenger/NotificationCenter.java
+index fa83b58..8088298 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/NotificationCenter.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/NotificationCenter.java
+@@ -240,6 +240,7 @@ public class NotificationCenter {
+     public static final int storiesSendAsUpdate = totalEvents++;
+     public static final int unconfirmedAuthUpdate = totalEvents++;
+     public static final int dialogPhotosUpdate = totalEvents++;
++    public static final int profilePhotoArchiveUpdated = totalEvents++;
+     public static final int channelRecommendationsLoaded = totalEvents++;
+     public static final int savedMessagesDialogsUpdate = totalEvents++;
+     public static final int savedReactionTagsUpdate = totalEvents++;
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/ProfilePhotoArchive.java b/TMessagesProj/src/main/java/org/telegram/messenger/ProfilePhotoArchive.java
+new file mode 100644
+index 0000000..7029f99
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/ProfilePhotoArchive.java
+@@ -0,0 +1,383 @@
++package org.telegram.messenger;
++
++import android.content.SharedPreferences;
++import android.text.TextUtils;
++import android.util.Base64;
++
++import org.telegram.tgnet.ConnectionsManager;
++import org.telegram.tgnet.InputSerializedData;
++import org.telegram.tgnet.OutputSerializedData;
++import org.telegram.tgnet.SerializedData;
++import org.telegram.tgnet.TLObject;
++import org.telegram.tgnet.TLRPC;
++
++import java.util.ArrayList;
++
++/**
++ * Archived profile photos.
++ *
++ * Today a profile photo can only stay on the profile or be deleted forever. An archived photo is
++ * hidden from the profile, so nobody else sees it, but the owner keeps it and can restore it later.
++ *
++ * Proposed server API (draft, see the methods below):
++ *   photos.archiveProfilePhoto#3b105159 id:InputPhoto = Bool;
++ *   photos.unarchiveProfilePhoto#232a4085 flags:# set_main:flags.0?true id:InputPhoto = photos.Photo;
++ *   photos.getArchivedProfilePhotos#5d7b6b62 offset:int limit:int = photos.Photos;
++ * photos.getUserPhotos skips archived photos for everyone, the owner included.
++ *
++ * Until the server has these methods, {@link #SERVER_SUPPORT} is false and this class simulates
++ * them on the device: archived photos are stored locally and filtered out of the owner's own
++ * photo list. Changing the main photo still uses the existing photos.updateProfilePhoto.
++ */
++public class ProfilePhotoArchive extends BaseController {
++
++    public static boolean SERVER_SUPPORT = false;
++
++    private static final String PREF_KEY = "profile_photo_archive";
++
++    public static class Entry {
++        public final TLRPC.Photo photo;
++        public final int archiveDate;
++
++        Entry(TLRPC.Photo photo, int archiveDate) {
++            this.photo = photo;
++            this.archiveDate = archiveDate;
++        }
++    }
++
++    private final ArrayList<Entry> entries = new ArrayList<>();
++    private boolean loaded;
++
++    private static final ProfilePhotoArchive[] Instance = new ProfilePhotoArchive[UserConfig.MAX_ACCOUNT_COUNT];
++
++    public static ProfilePhotoArchive getInstance(int num) {
++        ProfilePhotoArchive local = Instance[num];
++        if (local == null) {
++            synchronized (ProfilePhotoArchive.class) {
++                local = Instance[num];
++                if (local == null) {
++                    Instance[num] = local = new ProfilePhotoArchive(num);
++                }
++            }
++        }
++        return local;
++    }
++
++    public ProfilePhotoArchive(int num) {
++        super(num);
++    }
++
++    // ---------------------------------------------------------------- public API
++
++    public ArrayList<Entry> getEntries() {
++        load();
++        return entries;
++    }
++
++    public int getCount() {
++        load();
++        return entries.size();
++    }
++
++    public boolean isArchived(long photoId) {
++        return indexOf(photoId) >= 0;
++    }
++
++    /** Hides the photo from the profile. If it was the main photo, the next one becomes main. */
++    public void archive(TLRPC.Photo photo) {
++        if (photo == null || isArchived(photo.id)) {
++            return;
++        }
++        if (SERVER_SUPPORT) {
++            TL_photos_archiveProfilePhoto req = new TL_photos_archiveProfilePhoto();
++            req.id = toInput(photo);
++            getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
++                if (error == null) {
++                    applyArchived(photo);
++                }
++            }));
++        } else {
++            applyArchived(photo);
++        }
++    }
++
++    /** Puts an archived photo back on the profile, optionally as the main photo. */
++    public void restore(long photoId, boolean setMain) {
++        int index = indexOf(photoId);
++        if (index < 0) {
++            return;
++        }
++        Entry entry = entries.remove(index);
++        save();
++
++        TLRPC.User self = getUserConfig().getCurrentUser();
++        boolean hasNoPhoto = self == null || self.photo == null || self.photo instanceof TLRPC.TL_userProfilePhotoEmpty;
++        if (SERVER_SUPPORT) {
++            TL_photos_unarchiveProfilePhoto req = new TL_photos_unarchiveProfilePhoto();
++            req.set_main = setMain || hasNoPhoto;
++            req.id = toInput(entry.photo);
++            getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
++                if (response instanceof TLRPC.TL_photos_photo) {
++                    applyMainPhoto((TLRPC.TL_photos_photo) response);
++                }
++                reloadOwnPhotos();
++            }));
++        } else if (setMain || hasNoPhoto) {
++            setMainPhoto(entry.photo);
++        } else {
++            reloadOwnPhotos();
++        }
++        notifyChanged();
++    }
++
++    /** Deletes an archived photo forever (photos.deletePhotos). */
++    public void deletePermanently(long photoId) {
++        int index = indexOf(photoId);
++        if (index < 0) {
++            return;
++        }
++        Entry entry = entries.remove(index);
++        save();
++        getMessagesController().deleteUserPhoto(toInput(entry.photo));
++        getMessagesStorage().clearUserPhoto(getUserConfig().getClientUserId(), entry.photo.id);
++        notifyChanged();
++    }
++
++    /**
++     * Called with every photos.getUserPhotos result for the current user. Simulates the server:
++     * archived photos are skipped, and the stored copies get fresh file references.
++     */
++    public void filterOwnPhotos(TLRPC.photos_Photos res) {
++        if (res == null || SERVER_SUPPORT) {
++            return;
++        }
++        load();
++        if (entries.isEmpty()) {
++            return;
++        }
++        boolean refreshed = false;
++        for (int i = res.photos.size() - 1; i >= 0; i--) {
++            TLRPC.Photo photo = res.photos.get(i);
++            int index = photo == null ? -1 : indexOf(photo.id);
++            if (index >= 0) {
++                entries.set(index, new Entry(photo, entries.get(index).archiveDate));
++                res.photos.remove(i);
++                res.count = Math.max(0, res.count - 1);
++                refreshed = true;
++            }
++        }
++        if (refreshed) {
++            save();
++        }
++    }
++
++    // ---------------------------------------------------------------- internals
++
++    private void applyArchived(TLRPC.Photo photo) {
++        load();
++        entries.add(0, new Entry(photo, getConnectionsManager().getCurrentTime()));
++        save();
++
++        long selfId = getUserConfig().getClientUserId();
++        MessagesController.DialogPhotos dialogPhotos = getMessagesController().getDialogPhotos(selfId);
++        dialogPhotos.removePhoto(photo.id);
++
++        TLRPC.User self = getUserConfig().getCurrentUser();
++        if (self != null && self.photo != null && self.photo.photo_id == photo.id) {
++            TLRPC.Photo next = null;
++            for (int i = 0; i < dialogPhotos.photos.size(); i++) {
++                TLRPC.Photo p = dialogPhotos.photos.get(i);
++                if (p != null && p.id != photo.id && !isArchived(p.id)) {
++                    next = p;
++                    break;
++                }
++            }
++            if (next != null) {
++                setMainPhoto(next);
++            } else {
++                self.photo = new TLRPC.TL_userProfilePhotoEmpty();
++                getUserConfig().setCurrentUser(self);
++                getUserConfig().saveConfig(true);
++                getNotificationCenter().postNotificationName(NotificationCenter.mainUserInfoChanged);
++                getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_ALL);
++            }
++        }
++        notifyChanged();
++    }
++
++    /** Makes an existing photo the main one with the current API (photos.updateProfilePhoto). */
++    private void setMainPhoto(TLRPC.Photo photo) {
++        TLRPC.User self = getUserConfig().getCurrentUser();
++        if (self != null) {
++            TLRPC.PhotoSize small = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, 90);
++            TLRPC.PhotoSize big = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, 1000);
++            if (small != null && big != null) {
++                TLRPC.TL_userProfilePhoto userPhoto = new TLRPC.TL_userProfilePhoto();
++                userPhoto.photo_id = photo.id;
++                userPhoto.photo_small = small.location;
++                userPhoto.photo_big = big.location;
++                userPhoto.dc_id = photo.dc_id;
++                userPhoto.has_video = !photo.video_sizes.isEmpty();
++                self.photo = userPhoto;
++                getUserConfig().setCurrentUser(self);
++                getUserConfig().saveConfig(true);
++                getNotificationCenter().postNotificationName(NotificationCenter.mainUserInfoChanged);
++                getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_ALL);
++            }
++        }
++        TLRPC.TL_photos_updateProfilePhoto req = new TLRPC.TL_photos_updateProfilePhoto();
++        req.id = toInput(photo);
++        getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
++            if (response instanceof TLRPC.TL_photos_photo) {
++                applyMainPhoto((TLRPC.TL_photos_photo) response);
++            }
++            reloadOwnPhotos();
++        }));
++    }
++
++    private void applyMainPhoto(TLRPC.TL_photos_photo res) {
++        getMessagesController().putUsers(res.users, false);
++        TLRPC.User user = getMessagesController().getUser(getUserConfig().getClientUserId());
++        if (user != null) {
++            getUserConfig().setCurrentUser(user);
++            getUserConfig().saveConfig(true);
++        }
++        getNotificationCenter().postNotificationName(NotificationCenter.mainUserInfoChanged);
++        getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_ALL);
++    }
++
++    private void reloadOwnPhotos() {
++        MessagesController.DialogPhotos dialogPhotos = getMessagesController().getDialogPhotos(getUserConfig().getClientUserId());
++        dialogPhotos.reset();
++        dialogPhotos.load(0, MessagesController.DialogPhotos.STEP);
++    }
++
++    private void notifyChanged() {
++        getNotificationCenter().postNotificationName(NotificationCenter.profilePhotoArchiveUpdated);
++    }
++
++    private int indexOf(long photoId) {
++        load();
++        for (int i = 0; i < entries.size(); i++) {
++            if (entries.get(i).photo.id == photoId) {
++                return i;
++            }
++        }
++        return -1;
++    }
++
++    private static TLRPC.InputPhoto toInput(TLRPC.Photo photo) {
++        TLRPC.TL_inputPhoto input = new TLRPC.TL_inputPhoto();
++        input.id = photo.id;
++        input.access_hash = photo.access_hash;
++        input.file_reference = photo.file_reference != null ? photo.file_reference : new byte[0];
++        return input;
++    }
++
++    private void load() {
++        if (loaded) {
++            return;
++        }
++        loaded = true;
++        String stored = getMessagesController().getMainSettings().getString(PREF_KEY, null);
++        if (TextUtils.isEmpty(stored)) {
++            return;
++        }
++        for (String line : stored.split("\n")) {
++            int sep = line.indexOf(':');
++            if (sep <= 0) {
++                continue;
++            }
++            try {
++                int date = Integer.parseInt(line.substring(0, sep));
++                SerializedData data = new SerializedData(Base64.decode(line.substring(sep + 1), Base64.NO_WRAP));
++                TLRPC.Photo photo = TLRPC.Photo.TLdeserialize(data, data.readInt32(false), false);
++                data.cleanup();
++                if (photo != null) {
++                    entries.add(new Entry(photo, date));
++                }
++            } catch (Exception e) {
++                FileLog.e(e);
++            }
++        }
++    }
++
++    private void save() {
++        StringBuilder sb = new StringBuilder();
++        for (Entry entry : entries) {
++            SerializedData data = new SerializedData(entry.photo.getObjectSize());
++            entry.photo.serializeToStream(data);
++            if (sb.length() > 0) {
++                sb.append('\n');
++            }
++            sb.append(entry.archiveDate).append(':').append(Base64.encodeToString(data.toByteArray(), Base64.NO_WRAP));
++            data.cleanup();
++        }
++        SharedPreferences.Editor editor = getMessagesController().getMainSettings().edit();
++        if (sb.length() == 0) {
++            editor.remove(PREF_KEY);
++        } else {
++            editor.putString(PREF_KEY, sb.toString());
++        }
++        editor.apply();
++    }
++
++    // ---------------------------------------------------------------- proposed TL methods
++
++    public static class TL_photos_archiveProfilePhoto extends TLObject {
++        public static final int constructor = 0x3b105159;
++
++        public TLRPC.InputPhoto id;
++
++        @Override
++        public TLObject deserializeResponse(InputSerializedData stream, int constructor, boolean exception) {
++            return TLRPC.Bool.TLdeserialize(stream, constructor, exception);
++        }
++
++        @Override
++        public void serializeToStream(OutputSerializedData stream) {
++            stream.writeInt32(constructor);
++            id.serializeToStream(stream);
++        }
++    }
++
++    public static class TL_photos_unarchiveProfilePhoto extends TLObject {
++        public static final int constructor = 0x232a4085;
++
++        public int flags;
++        public boolean set_main;
++        public TLRPC.InputPhoto id;
++
++        @Override
++        public TLObject deserializeResponse(InputSerializedData stream, int constructor, boolean exception) {
++            return TLRPC.TL_photos_photo.TLdeserialize(stream, constructor, exception);
++        }
++
++        @Override
++        public void serializeToStream(OutputSerializedData stream) {
++            stream.writeInt32(constructor);
++            flags = set_main ? (flags | 1) : (flags & ~1);
++            stream.writeInt32(flags);
++            id.serializeToStream(stream);
++        }
++    }
++
++    public static class TL_photos_getArchivedProfilePhotos extends TLObject {
++        public static final int constructor = 0x5d7b6b62;
++
++        public int offset;
++        public int limit;
++
++        @Override
++        public TLObject deserializeResponse(InputSerializedData stream, int constructor, boolean exception) {
++            return TLRPC.photos_Photos.TLdeserialize(stream, constructor, exception);
++        }
++
++        @Override
++        public void serializeToStream(OutputSerializedData stream) {
++            stream.writeInt32(constructor);
++            stream.writeInt32(offset);
++            stream.writeInt32(limit);
++        }
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/ArchivedPhotosAdapter.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/ArchivedPhotosAdapter.java
+new file mode 100644
+index 0000000..caddd85
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/ArchivedPhotosAdapter.java
+@@ -0,0 +1,280 @@
++package org.telegram.ui.Components;
++
++import static org.telegram.messenger.AndroidUtilities.dp;
++import static org.telegram.messenger.LocaleController.getString;
++
++import android.content.Context;
++import android.content.DialogInterface;
++import android.graphics.Color;
++import android.graphics.drawable.GradientDrawable;
++import android.util.TypedValue;
++import android.view.Gravity;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.FrameLayout;
++import android.widget.TextView;
++
++import androidx.annotation.NonNull;
++import androidx.recyclerview.widget.RecyclerView;
++
++import org.telegram.messenger.AndroidUtilities;
++import org.telegram.messenger.FileLoader;
++import org.telegram.messenger.ImageLocation;
++import org.telegram.messenger.LocaleController;
++import org.telegram.messenger.MessageObject;
++import org.telegram.messenger.NotificationCenter;
++import org.telegram.messenger.ProfilePhotoArchive;
++import org.telegram.messenger.R;
++import org.telegram.tgnet.TLRPC;
++import org.telegram.ui.ActionBar.AlertDialog;
++import org.telegram.ui.ActionBar.BaseFragment;
++import org.telegram.ui.ActionBar.Theme;
++import org.telegram.ui.Cells.TextInfoPrivacyCell;
++import org.telegram.ui.PhotoViewer;
++
++import java.util.ArrayList;
++import java.util.Date;
++
++/**
++ * Grid of archived profile photos, shown in the "Archived Photos" tab of the user's own profile,
++ * next to "Posts" and "Archived Posts".
++ */
++public class ArchivedPhotosAdapter extends RecyclerListView.SelectionAdapter implements NotificationCenter.NotificationCenterDelegate {
++
++    public static final int VIEW_TYPE_PHOTO = 0;
++    public static final int VIEW_TYPE_INFO = 1;
++
++    private final Context context;
++    private final int currentAccount;
++    private final Theme.ResourcesProvider resourcesProvider;
++    private final ArrayList<ProfilePhotoArchive.Entry> items = new ArrayList<>();
++    private RecyclerListView attachedList;
++
++    public ArchivedPhotosAdapter(Context context, int currentAccount, Theme.ResourcesProvider resourcesProvider) {
++        this.context = context;
++        this.currentAccount = currentAccount;
++        this.resourcesProvider = resourcesProvider;
++        reload();
++    }
++
++    private void reload() {
++        items.clear();
++        items.addAll(ProfilePhotoArchive.getInstance(currentAccount).getEntries());
++    }
++
++    public boolean isPhoto(int position) {
++        return position >= 0 && position < items.size();
++    }
++
++    @Override
++    public void onAttachedToRecyclerView(@NonNull RecyclerView recyclerView) {
++        super.onAttachedToRecyclerView(recyclerView);
++        if (recyclerView instanceof RecyclerListView) {
++            attachedList = (RecyclerListView) recyclerView;
++        }
++        NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.profilePhotoArchiveUpdated);
++        reload();
++        notifyDataSetChanged();
++    }
++
++    @Override
++    public void onDetachedFromRecyclerView(@NonNull RecyclerView recyclerView) {
++        super.onDetachedFromRecyclerView(recyclerView);
++        if (attachedList == recyclerView) {
++            attachedList = null;
++        }
++        NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.profilePhotoArchiveUpdated);
++    }
++
++    @Override
++    public void didReceivedNotification(int id, int account, Object... args) {
++        if (id == NotificationCenter.profilePhotoArchiveUpdated) {
++            reload();
++            notifyDataSetChanged();
++        }
++    }
++
++    @Override
++    public int getItemCount() {
++        return items.isEmpty() ? 0 : items.size() + 1;
++    }
++
++    @Override
++    public int getItemViewType(int position) {
++        return position < items.size() ? VIEW_TYPE_PHOTO : VIEW_TYPE_INFO;
++    }
++
++    @Override
++    public boolean isEnabled(RecyclerView.ViewHolder holder) {
++        return holder.getItemViewType() == VIEW_TYPE_PHOTO;
++    }
++
++    @NonNull
++    @Override
++    public RecyclerView.ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
++        View view;
++        if (viewType == VIEW_TYPE_PHOTO) {
++            view = new PhotoCell(context);
++        } else {
++            TextInfoPrivacyCell cell = new TextInfoPrivacyCell(context, resourcesProvider);
++            cell.setText(getString(R.string.ArchivedPhotosInfo));
++            cell.setBackground(null);
++            view = cell;
++        }
++        view.setLayoutParams(new RecyclerView.LayoutParams(RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT));
++        return new RecyclerListView.Holder(view);
++    }
++
++    @Override
++    public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holder, int position) {
++        if (holder.getItemViewType() == VIEW_TYPE_PHOTO) {
++            ((PhotoCell) holder.itemView).set(items.get(position), position);
++        }
++    }
++
++    // ------------------------------------------------------------------ actions
++
++    public void onItemClick(BaseFragment fragment, View view, int position) {
++        if (fragment == null || !isPhoto(position)) {
++            return;
++        }
++        final ProfilePhotoArchive.Entry entry = items.get(position);
++        final long photoId = entry.photo.id;
++        ItemOptions.makeOptions(fragment, view)
++            .add(R.drawable.msg_openprofile, getString(R.string.ArchivedPhotoOpen), () -> openPhoto(fragment, entry))
++            .add(R.drawable.msg_unarchive, getString(R.string.RestoreToProfile), () -> restore(fragment, entry, false))
++            .add(R.drawable.msg_photos, getString(R.string.RestoreAsMainPhoto), () -> restore(fragment, entry, true))
++            .addGap()
++            .add(R.drawable.msg_delete, getString(R.string.DeletePermanently), true, () -> confirmDelete(fragment, photoId))
++            .show();
++    }
++
++    private void restore(BaseFragment fragment, ProfilePhotoArchive.Entry entry, boolean asMain) {
++        ProfilePhotoArchive.getInstance(currentAccount).restore(entry.photo.id, asMain);
++        showPhotoBulletin(fragment, entry.photo, getString(R.string.PhotoRestoredTitle),
++            getString(asMain ? R.string.PhotoRestoredMainInfo : R.string.PhotoRestoredInfo), null);
++    }
++
++    private void confirmDelete(BaseFragment fragment, long photoId) {
++        if (fragment.getParentActivity() == null) {
++            return;
++        }
++        AlertDialog dialog = new AlertDialog.Builder(fragment.getParentActivity(), resourcesProvider)
++            .setTitle(getString(R.string.DeletePhotoPermanentlyTitle))
++            .setMessage(getString(R.string.DeletePhotoPermanentlyText))
++            .setPositiveButton(getString(R.string.Delete), (d, w) -> ProfilePhotoArchive.getInstance(currentAccount).deletePermanently(photoId))
++            .setNegativeButton(getString(R.string.Cancel), null)
++            .create();
++        fragment.showDialog(dialog);
++        TextView button = (TextView) dialog.getButton(DialogInterface.BUTTON_POSITIVE);
++        if (button != null) {
++            button.setTextColor(Theme.getColor(Theme.key_text_RedBold, resourcesProvider));
++        }
++    }
++
++    private void openPhoto(BaseFragment fragment, ProfilePhotoArchive.Entry entry) {
++        TLRPC.PhotoSize big = FileLoader.getClosestPhotoSizeWithSize(entry.photo.sizes, 1280);
++        if (big == null || fragment.getParentActivity() == null) {
++            return;
++        }
++        final long photoId = entry.photo.id;
++        PhotoViewer.getInstance().setParentActivity(fragment);
++        PhotoViewer.getInstance().openPhoto(big.location, ImageLocation.getForPhoto(big, entry.photo), new PhotoViewer.EmptyPhotoViewerProvider() {
++            @Override
++            public PhotoViewer.PlaceProviderObject getPlaceForPhoto(MessageObject messageObject, TLRPC.FileLocation fileLocation, int index, boolean needPreview, boolean closing) {
++                PhotoCell cell = findCell(photoId);
++                if (cell == null) {
++                    return null;
++                }
++                int[] coords = new int[2];
++                cell.imageView.getLocationInWindow(coords);
++                PhotoViewer.PlaceProviderObject object = new PhotoViewer.PlaceProviderObject();
++                object.viewX = coords[0];
++                object.viewY = coords[1];
++                object.parentView = attachedList;
++                object.imageReceiver = cell.imageView.getImageReceiver();
++                object.thumb = object.imageReceiver.getBitmapSafe();
++                return object;
++            }
++        });
++    }
++
++    private PhotoCell findCell(long photoId) {
++        if (attachedList == null) {
++            return null;
++        }
++        for (int i = 0; i < attachedList.getChildCount(); i++) {
++            View child = attachedList.getChildAt(i);
++            if (child instanceof PhotoCell && ((PhotoCell) child).photoId == photoId) {
++                return (PhotoCell) child;
++            }
++        }
++        return null;
++    }
++
++    /** The bulletin shown after a photo is archived from the profile, with Undo. */
++    public static void showArchivedBulletin(BaseFragment fragment, TLRPC.Photo photo, boolean wasMain, Runnable onUndo) {
++        if (fragment == null || photo == null) {
++            return;
++        }
++        boolean isVideo = !photo.video_sizes.isEmpty();
++        showPhotoBulletin(fragment, photo, getString(isVideo ? R.string.VideoArchivedTitle : R.string.PhotoArchivedTitle),
++            getString(wasMain ? R.string.PhotoArchivedMainInfo : R.string.PhotoArchivedInfo), onUndo);
++    }
++
++    private static void showPhotoBulletin(BaseFragment fragment, TLRPC.Photo photo, CharSequence title, CharSequence subtitle, Runnable onUndo) {
++        Bulletin.TwoLineLayout layout = new Bulletin.TwoLineLayout(fragment.getContext(), fragment.getResourceProvider());
++        TLRPC.PhotoSize thumb = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, dp(28), true, null, false);
++        TLRPC.PhotoSize size = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, dp(28), true, thumb, true);
++        layout.imageView.setImage(ImageLocation.getForPhoto(size, photo), "28_28", ImageLocation.getForPhoto(thumb, photo), "28_28", null, 0, 0, null);
++        layout.imageView.getImageReceiver().setRoundRadius(dp(14));
++        layout.titleTextView.setText(title);
++        layout.subtitleTextView.setText(subtitle);
++        if (onUndo != null) {
++            layout.setButton(new Bulletin.UndoButton(fragment.getContext(), true, fragment.getResourceProvider())
++                .setText(getString(R.string.Undo))
++                .setUndoAction(onUndo));
++        }
++        BulletinFactory.of(fragment).create(layout, onUndo != null ? Bulletin.DURATION_PROLONG : Bulletin.DURATION_LONG).show();
++    }
++
++    // ------------------------------------------------------------------ cell
++
++    private static class PhotoCell extends FrameLayout {
++        final BackupImageView imageView;
++        final TextView dateView;
++        long photoId;
++
++        PhotoCell(Context context) {
++            super(context);
++            imageView = new BackupImageView(context);
++            addView(imageView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
++
++            View shade = new View(context);
++            shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{0, 0x66000000}));
++            addView(shade, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 36, Gravity.BOTTOM));
++
++            dateView = new TextView(context);
++            dateView.setTextColor(Color.WHITE);
++            dateView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12);
++            dateView.setTypeface(AndroidUtilities.bold());
++            addView(dateView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM | Gravity.LEFT, 7, 0, 0, 5));
++        }
++
++        void set(ProfilePhotoArchive.Entry entry, int position) {
++            TLRPC.Photo photo = entry.photo;
++            photoId = photo.id;
++            TLRPC.PhotoSize small = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, 50);
++            TLRPC.PhotoSize big = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, 320);
++            imageView.setImage(ImageLocation.getForPhoto(big, photo), "160_160", ImageLocation.getForPhoto(small, photo), "b", null, 0, 0, photo);
++            dateView.setText(LocaleController.getInstance().getFormatterMonthYear().format(new Date(photo.date * 1000L)));
++            int column = position % 3;
++            setPadding(column == 0 ? 0 : dp(1), 0, column == 2 ? 0 : dp(1), dp(2));
++        }
++
++        @Override
++        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
++            super.onMeasure(widthMeasureSpec, widthMeasureSpec);
++        }
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/SharedMediaLayout.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/SharedMediaLayout.java
+index 08f09ab..eb875f6 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/SharedMediaLayout.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/SharedMediaLayout.java
+@@ -203,6 +203,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+     public static final int TAB_BOT_PREVIEWS = 13;
+     public static final int TAB_GIFTS = 14;
+     public static final int TAB_POLL = 15;
++    public static final int TAB_ARCHIVED_PHOTOS = 16;
+     private static final int TAB_STORIES_ALBUM_PREFIX = 0x00010000;
+     private static final int TAB_STORIES_ALBUM_MASK = 0x0000FFFF;
+ 
+@@ -719,6 +720,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+     private SharedDocumentsAdapter audioAdapter;
+     private PollAdapter pollAdapter;
+     private GifAdapter gifAdapter;
++    private ArchivedPhotosAdapter archivedPhotosAdapter;
+     private CommonGroupsAdapter commonGroupsAdapter;
+     private ChannelRecommendationsAdapter channelRecommendationsAdapter;
+     private SavedDialogsAdapter savedDialogsAdapter;
+@@ -2036,6 +2038,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+         audioAdapter = new SharedDocumentsAdapter(context, 4);
+         pollAdapter = new PollAdapter(context, profileActivity.getCurrentAccount(), profileActivity.getResourceProvider());
+         gifAdapter = new GifAdapter(context);
++        archivedPhotosAdapter = new ArchivedPhotosAdapter(context, profileActivity.getCurrentAccount(), resourcesProvider);
+         documentsSearchAdapter = new MediaSearchAdapter(context, 1);
+         audioSearchAdapter = new MediaSearchAdapter(context, 4);
+         linksSearchAdapter = new MediaSearchAdapter(context, 3);
+@@ -2592,6 +2595,9 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+                         }
+                         return 1;
+                     }
++                    if (mediaPage.listView.getAdapter() == archivedPhotosAdapter) {
++                        return archivedPhotosAdapter.isPhoto(position) ? 1 : mediaPage.layoutManager.getSpanCount();
++                    }
+                     if (mediaPage.listView.getAdapter() != gifAdapter) {
+                         return mediaPage.layoutManager.getSpanCount();
+                     }
+@@ -2928,6 +2934,10 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+                 }
+             });
+             mediaPages[a].listView.setOnItemClickListener((view, position, x, y) -> {
++                if (mediaPage.listView.getAdapter() == archivedPhotosAdapter) {
++                    archivedPhotosAdapter.onItemClick(profileActivity, view, position);
++                    return;
++                }
+                 if (mediaPage.selectedType == TAB_GROUPUSERS) {
+                     if (view instanceof UserCell) {
+                         TLRPC.ChatParticipant participant;
+@@ -3299,7 +3309,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+                     if (photoVideoChangeColumnsAnimation) {
+                         return false;
+                     }
+-                    if (mediaPage.listView.getAdapter() == savedMessagesSearchAdapter) {
++                    if (mediaPage.listView.getAdapter() == savedMessagesSearchAdapter || mediaPage.listView.getAdapter() == archivedPhotosAdapter) {
+                         return false;
+                     }
+                     if (isActionModeShowed && mediaPage.selectedType != TAB_SAVED_DIALOGS) {
+@@ -4661,7 +4671,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+             if (lastVisiblePosition + 1 >= profileActivity.getMessagesController().getSavedMessagesController().getLoadedCount()) {
+                 profileActivity.getMessagesController().getSavedMessagesController().loadDialogs(false);
+             }
+-        } else if (mediaPage.selectedType != TAB_RECOMMENDED_CHANNELS && mediaPage.selectedType != TAB_SAVED_MESSAGES && mediaPage.selectedType != TAB_BOT_PREVIEWS && mediaPage.selectedType != TAB_GIFTS) {
++        } else if (mediaPage.selectedType != TAB_RECOMMENDED_CHANNELS && mediaPage.selectedType != TAB_SAVED_MESSAGES && mediaPage.selectedType != TAB_BOT_PREVIEWS && mediaPage.selectedType != TAB_GIFTS && mediaPage.selectedType != TAB_ARCHIVED_PHOTOS) {
+             final int threshold;
+             if (mediaPage.selectedType == 0) {
+                 threshold = 3;
+@@ -4821,6 +4831,7 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+             type != TAB_RECOMMENDED_CHANNELS &&
+             type != TAB_BOT_PREVIEWS &&
+             type != TAB_GIFTS &&
++            type != TAB_ARCHIVED_PHOTOS &&
+             type != TAB_POLL // the poll adapter has no search
+         );
+     }
+@@ -6916,6 +6927,9 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+                     tabs.add(new Pair(TAB_STORIES, getString(R.string.ProfileStories)));
+                     if (isStoriesView()) {
+                         tabs.add(new Pair(TAB_ARCHIVED_STORIES, getString(R.string.ProfileArchivedStories)));
++                        if (dialog_id == profileActivity.getUserConfig().getClientUserId()) {
++                            tabs.add(new Pair(TAB_ARCHIVED_PHOTOS, getString(R.string.ArchivedPhotos)));
++                        }
+                     }
+                 }
+             }
+@@ -7276,6 +7290,12 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+                     storiesReorder.attachToRecyclerView(mediaPages[a].listView);
+                 }
+                 spanCount = mediaColumnsCount[1];
++            } else if (mediaPages[a].selectedType == TAB_ARCHIVED_PHOTOS) {
++                if (currentAdapter != archivedPhotosAdapter) {
++                    recycleAdapter(currentAdapter);
++                    mediaPages[a].listView.setAdapter(archivedPhotosAdapter);
++                }
++                spanCount = 3;
+             } else if (mediaPages[a].selectedType == TAB_RECOMMENDED_CHANNELS) {
+                 sections = true;
+                 if (currentAdapter != channelRecommendationsAdapter) {
+@@ -7406,6 +7426,8 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+ 
+             } else if (mediaPages[a].selectedType == TAB_GIFTS) {
+ 
++            } else if (mediaPages[a].selectedType == TAB_ARCHIVED_PHOTOS) {
++                mediaPages[a].emptyView.showProgress(false, false); // archived photos are stored locally, nothing to load
+             } else {
+                 int type = mediaPages[a].selectedType;
+                 if (type == TAB_POLL) {
+@@ -7458,6 +7480,11 @@ public class SharedMediaLayout extends FrameLayout implements Theme.Colorable, N
+                         StoryRecorder.getInstance(profileActivity.getParentActivity(), profileActivity.getCurrentAccount()).open(null);
+                     }
+                 });
++            } else if (mediaPages[a].selectedType == TAB_ARCHIVED_PHOTOS) {
++                mediaPages[a].emptyView.stickerView.setVisibility(View.GONE);
++                mediaPages[a].emptyView.button.setVisibility(View.GONE);
++                mediaPages[a].emptyView.title.setText(getString(R.string.ArchivedPhotosEmpty));
++                mediaPages[a].emptyView.subtitle.setText(getString(R.string.ArchivedPhotosEmptyInfo));
+             } else if (mediaPages[a].selectedType == TAB_ARCHIVED_STORIES) {
+                 if (isSelf()) {
+                     mediaPages[a].emptyView.stickerView.setVisibility(View.GONE);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java
+index 9c844fe..9fed4e3 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java
+@@ -158,6 +158,7 @@ import org.telegram.messenger.MediaController;
+ import org.telegram.messenger.MediaDataController;
+ import org.telegram.messenger.MessageObject;
+ import org.telegram.messenger.MessagesController;
++import org.telegram.messenger.ProfilePhotoArchive;
+ import org.telegram.messenger.MessagesStorage;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.NotificationsController;
+@@ -244,6 +245,7 @@ import org.telegram.ui.Components.ChatNotificationsPopupWrapper;
+ import org.telegram.ui.Components.ColoredImageSpan;
+ import org.telegram.ui.Components.CombinedDrawable;
+ import org.telegram.ui.Components.CrossfadeDrawable;
++import org.telegram.ui.Components.ArchivedPhotosAdapter;
+ import org.telegram.ui.Components.CubicBezierInterpolator;
+ import org.telegram.ui.Components.DotDividerSpan;
+ import org.telegram.ui.Components.EmojiPacksAlert;
+@@ -621,6 +623,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+     private final static int enable_no_forwards = 46;
+     private final static int disable_no_forwards = 47;
+     private final static int send_money = 48;
++    private final static int archive_avatar = 49;
+ 
+     private Rect rect = new Rect();
+ 
+@@ -2707,8 +2710,10 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+                 } else {
+                     final float stories = sharedMediaLayout.getTabVisibility(SharedMediaLayout.TAB_STORIES, true);
+                     final float archivedStories = sharedMediaLayout.getTabVisibility(SharedMediaLayout.TAB_ARCHIVED_STORIES, false);
+-                    offset = navigationBarHeight + additionFloatingButtonOffset +
+-                        (int) (dp(52) - bottomButtonsContainer.getTranslationY() - archivedStories * getBottomButtonHiddenOffset(bottomButtonContainer[1]) - stories * getBottomButtonHiddenOffset(bottomButtonContainer[0]));
++                    final float archivedPhotos = Math.min(1f, sharedMediaLayout.getTabVisibility(SharedMediaLayout.TAB_ARCHIVED_PHOTOS, false));
++                    final float buttonSpace = dp(52) - bottomButtonsContainer.getTranslationY() - archivedStories * getBottomButtonHiddenOffset(bottomButtonContainer[1]) - stories * getBottomButtonHiddenOffset(bottomButtonContainer[0]);
++                    // never go below the bottom tabs; the Archived Photos tab has no bottom button to clear
++                    offset = navigationBarHeight + additionFloatingButtonOffset + (int) ((1f - archivedPhotos) * Math.max(0, buttonSpace));
+                 }
+                 final float gifts = sharedMediaLayout != null && sharedMediaLayout.giftsContainer != null ? sharedMediaLayout.getTabVisibility(SharedMediaLayout.TAB_GIFTS, false) : 0;
+                 if (gifts > 0) {
+@@ -3343,12 +3348,16 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+                     if (location == null) {
+                         return;
+                     }
++                    final boolean canArchive = canArchiveAvatars() && canArchivePhoto(avatarsViewPager.getPhoto(avatarsViewPager.getRealPosition()));
+                     if (location.imageType == FileLoader.IMAGE_TYPE_ANIMATION) {
+                         builder.setTitle(LocaleController.getString(R.string.AreYouSureDeleteVideoTitle));
+-                        builder.setMessage(getString(R.string.AreYouSureDeleteVideo));
++                        builder.setMessage(getString(canArchive ? R.string.AreYouSureDeleteVideoOrArchive : R.string.AreYouSureDeleteVideo));
+                     } else {
+                         builder.setTitle(LocaleController.getString(R.string.AreYouSureDeletePhotoTitle));
+-                        builder.setMessage(getString(R.string.AreYouSureDeletePhoto));
++                        builder.setMessage(getString(canArchive ? R.string.AreYouSureDeletePhotoOrArchive : R.string.AreYouSureDeletePhoto));
++                    }
++                    if (canArchive) {
++                        builder.setNeutralButton(getString(R.string.ArchivePhotoAction), (dialogInterface, i) -> archiveCurrentAvatar());
+                     }
+                     builder.setPositiveButton(LocaleController.getString(R.string.Delete), (dialogInterface, i) -> {
+                         int position = avatarsViewPager.getRealPosition();
+@@ -3426,6 +3435,8 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+                     }
+                 } else if (id == add_photo) {
+                     onWriteButtonClick();
++                } else if (id == archive_avatar) {
++                    archiveCurrentAvatar();
+                 }
+             }
+         });
+@@ -3628,6 +3639,9 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+                         if (imageUpdater != null) {
+                             otherItem.showSubItem(edit_avatar);
+                             otherItem.showSubItem(delete_avatar);
++                            if (canArchiveAvatars()) {
++                                otherItem.showSubItem(archive_avatar);
++                            }
+                             otherItem.hideSubItem(logout);
+                         }
+                     }
+@@ -7642,6 +7656,48 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.closeSearchByActiveAction);
+     }
+ 
++    private boolean canArchiveAvatars() {
++        return userId != 0 && userId == getUserConfig().getClientUserId() && imageUpdater != null;
++    }
++
++    private boolean canArchivePhoto(TLRPC.Photo photo) {
++        if (photo == null) {
++            return false;
++        }
++        TLRPC.UserFull userFull = getUserInfo();
++        return userFull == null || userFull.fallback_photo == null || userFull.fallback_photo.id != photo.id;
++    }
++
++    private void archiveCurrentAvatar() {
++        if (avatarsViewPager == null || !canArchiveAvatars()) {
++            return;
++        }
++        final int position = avatarsViewPager.getRealPosition();
++        final TLRPC.Photo photo = avatarsViewPager.getPhoto(position);
++        if (!canArchivePhoto(photo)) {
++            return;
++        }
++        final boolean wasMain = position == 0;
++        final boolean wasLast = avatarsViewPager.getRealCount() <= 1;
++        if (wasLast) {
++            setForegroundImage(true);
++        }
++        ProfilePhotoArchive.getInstance(currentAccount).archive(photo);
++        if (wasLast || avatarsViewPager.getRealCount() <= 0) {
++            avatarsViewPager.setVisibility(View.GONE);
++            avatarImage.setForegroundAlpha(1f);
++            avatarContainer.setVisibility(View.VISIBLE);
++            doNotSetForeground = true;
++            final View view = layoutManager.findViewByPosition(0);
++            if (view != null) {
++                listView.smoothScrollBy(0, view.getTop() - getHeaderExtraHeight(), CubicBezierInterpolator.EASE_OUT_QUINT);
++            }
++        }
++        final long photoId = photo.id;
++        ArchivedPhotosAdapter.showArchivedBulletin(this, photo, wasMain && !wasLast,
++            () -> ProfilePhotoArchive.getInstance(currentAccount).restore(photoId, wasMain));
++    }
++
+     private void onWriteButtonClick() {
+         if (userId != 0) {
+             if (imageUpdater != null) {
+@@ -9377,6 +9433,9 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+                                 otherItem.showSubItem(add_photo);
+                                 otherItem.showSubItem(edit_avatar);
+                                 otherItem.showSubItem(delete_avatar);
++                                if (canArchiveAvatars()) {
++                                    otherItem.showSubItem(archive_avatar);
++                                }
+                                 otherItem.hideSubItem(set_as_main);
+                                 otherItem.hideSubItem(logout);
+                             }
+@@ -9474,6 +9533,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+                                 otherItem.hideSubItem(set_as_main);
+                                 otherItem.hideSubItem(edit_avatar);
+                                 otherItem.hideSubItem(delete_avatar);
++                                otherItem.hideSubItem(archive_avatar);
+                                 otherItem.showSubItem(add_photo);
+                                 otherItem.showSubItem(logout);
+ //                                otherItem.showSubItem(edit_name);
+@@ -13249,6 +13309,9 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+             otherItem.addSubItem(set_as_main, R.drawable.msg_openprofile, LocaleController.getString(R.string.SetAsMain));
+             otherItem.addSubItem(gallery_menu_save, R.drawable.msg_gallery, LocaleController.getString(R.string.SaveToGallery));
+             //otherItem.addSubItem(edit_avatar, R.drawable.photo_paint, LocaleController.getString(R.string.EditPhoto));
++            if (canArchiveAvatars()) {
++                otherItem.addSubItem(archive_avatar, R.drawable.msg_archive, LocaleController.getString(R.string.ArchivePhotoAction));
++            }
+             otherItem.addSubItem(delete_avatar, R.drawable.msg_delete, LocaleController.getString(R.string.Delete));
+         } else {
+             otherItem.addSubItem(gallery_menu_save, R.drawable.msg_gallery, LocaleController.getString(R.string.SaveToGallery));
+@@ -13270,6 +13333,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+             otherItem.showSubItem(add_photo);
+             otherItem.hideSubItem(edit_avatar);
+             otherItem.hideSubItem(delete_avatar);
++            otherItem.hideSubItem(archive_avatar);
+         }
+ 
+         isCallAvailable = callItemVisible;
+diff --git a/TMessagesProj/src/main/res/values/strings.xml b/TMessagesProj/src/main/res/values/strings.xml
+index da8c1b7..676299d 100644
+--- a/TMessagesProj/src/main/res/values/strings.xml
++++ b/TMessagesProj/src/main/res/values/strings.xml
+@@ -12175,4 +12175,24 @@
+     <string name="AdsInfoCompactLaunchTitle">Easy to Launch</string>
+     <string name="AdsInfoCompactLaunchText">Anyone can launch ads — even with minimal budgets.</string>
+     <string name="AdsInfoCompactButton">Launch your Ad</string>
++    <string name="ArchivedPhotos">Archived Photos</string>
++    <string name="ArchivedPhotosInfo">Archived photos are removed from your profile but not deleted. Only you can see them, and you can restore any of them at any time.</string>
++    <string name="ArchivedPhotosEmpty">No archived photos yet...</string>
++    <string name="ArchivedPhotosEmptyInfo">Archived profile photos will appear here.</string>
++    <string name="ArchivePhotoAction">Archive</string>
++    <string name="PhotoArchivedTitle">Photo archived</string>
++    <string name="VideoArchivedTitle">Video archived</string>
++    <string name="PhotoArchivedInfo">Hidden from your profile. Only you can see it.</string>
++    <string name="PhotoArchivedMainInfo">Your previous photo is now your main photo.</string>
++    <string name="PhotoRestoredTitle">Photo restored</string>
++    <string name="PhotoRestoredInfo">It\'s back on your profile.</string>
++    <string name="PhotoRestoredMainInfo">It\'s your main photo again.</string>
++    <string name="ArchivedPhotoOpen">Open</string>
++    <string name="RestoreToProfile">Restore to Profile</string>
++    <string name="RestoreAsMainPhoto">Restore as Main Photo</string>
++    <string name="DeletePermanently">Delete Permanently</string>
++    <string name="DeletePhotoPermanentlyTitle">Delete Permanently</string>
++    <string name="DeletePhotoPermanentlyText">This photo will be deleted forever. This can\'t be undone.</string>
++    <string name="AreYouSureDeletePhotoOrArchive">Are you sure you want to delete this photo? You can also archive it to hide it from your profile without losing it.</string>
++    <string name="AreYouSureDeleteVideoOrArchive">Are you sure you want to delete this video? You can also archive it to hide it from your profile without losing it.</string>
+ </resources>
